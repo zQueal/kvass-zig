@@ -1,0 +1,8 @@
+kvass
+*.json
+.DS_Store
+*.sqlite
+zig-out/
+.zig-cache/
+*.out
+payload.bin
