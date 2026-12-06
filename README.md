@@ -26,6 +26,20 @@ No external dependencies at runtime. SQLite 3.49.1 is vendored as the official
 amalgamation in `vendor/sqlite/` and compiled into the binary (same schema and
 on-disk format as the Go version).
 
+## Platform support
+
+* **Windows (x86_64):** built and tested natively — `zig build`, `zig build test`,
+  CLI commands, sync and QR output all verified.
+* **Linux:** cross-compiles cleanly for `x86_64-linux-gnu`, `x86_64-linux-musl`
+  and `aarch64-linux-gnu`, including the test binaries. Runtime behavior has not
+  been verified here because no Linux environment was available; on Linux the
+  default database path uses `$HOME/.kvassdb.sqlite` and the server log uses
+  `localtime_r`.
+
+```powershell
+zig build -Dtarget=x86_64-linux-gnu
+```
+
 ## Source layout
 
 | File | Go counterpart |

@@ -10,6 +10,9 @@ const KvEntry = model.KvEntry;
 const State = model.State;
 const UpdateRequest = model.UpdateRequest;
 
+/// Static placeholder for zero-length BLOB binds (must outlive the statement).
+const empty_blob = [_]u8{0};
+
 pub const Persistence = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -122,15 +125,19 @@ pub const Persistence = struct {
             if (c.sqlite3_bind_int64(s.ptr, idx, value) != c.SQLITE_OK) return error.SqliteBind;
         }
 
+        // SQLITE_STATIC (a null destructor) is safe here: every bound slice is
+        // owned by the caller's arena or persistent argv memory and outlives
+        // the statement. Avoiding the SQLITE_TRANSIENT macro also keeps the
+        // translated header portable to targets such as aarch64, where Zig's
+        // C translator cannot cast -1 to a function pointer.
         fn bindText(s: *Statement, idx: c_int, text: []const u8) !void {
             const ptr: [*c]const u8 = if (text.len == 0) @ptrCast(@as([*:0]const u8, "")) else @ptrCast(text.ptr);
-            if (c.sqlite3_bind_text(s.ptr, idx, ptr, @intCast(text.len), c.SQLITE_TRANSIENT) != c.SQLITE_OK) return error.SqliteBind;
+            if (c.sqlite3_bind_text(s.ptr, idx, ptr, @intCast(text.len), null) != c.SQLITE_OK) return error.SqliteBind;
         }
 
         fn bindBlob(s: *Statement, idx: c_int, bytes: []const u8) !void {
-            var dummy: [1]u8 = .{0};
-            const ptr: *const anyopaque = if (bytes.len == 0) @ptrCast(&dummy) else @ptrCast(@alignCast(bytes.ptr));
-            if (c.sqlite3_bind_blob(s.ptr, idx, ptr, @intCast(bytes.len), c.SQLITE_TRANSIENT) != c.SQLITE_OK) return error.SqliteBind;
+            const ptr: *const anyopaque = if (bytes.len == 0) @ptrCast(&empty_blob) else @ptrCast(@alignCast(bytes.ptr));
+            if (c.sqlite3_bind_blob(s.ptr, idx, ptr, @intCast(bytes.len), null) != c.SQLITE_OK) return error.SqliteBind;
         }
 
         fn columnText(s: *Statement, alloc: std.mem.Allocator, idx: c_int) ![]const u8 {
