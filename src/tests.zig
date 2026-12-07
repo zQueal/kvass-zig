@@ -9,6 +9,9 @@ test {
     _ = qr;
     _ = @import("cli.zig");
     _ = @import("sync.zig");
+    _ = @import("observe.zig");
+    _ = @import("security.zig");
+    _ = @import("v2.zig");
 }
 
 test "sqlite is linked" {
@@ -103,6 +106,77 @@ test "push applies updates on remote like Go TestPush" {
     for (updates) |u| try remote.updateOn(u);
     const entry = (try remote.getEntry("foo")).?;
     try std.testing.expectEqualStrings("bar", entry.value);
+}
+
+test "v2 replay protection and request counters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const p = try persist.Persistence.open(alloc, std.testing.io, ":memory:");
+    defer p.close();
+    const store = @import("v2store.zig");
+    try store.ensureTables(p);
+    try std.testing.expect(try store.acceptCounter(p, 7, 5));
+    try std.testing.expect(!(try store.acceptCounter(p, 7, 5)));
+    try std.testing.expect(!(try store.acceptCounter(p, 7, 4)));
+    try std.testing.expect(try store.acceptCounter(p, 7, 6));
+    try std.testing.expectEqual(@as(u64, 1), try store.nextRequestCounter(p));
+    try std.testing.expectEqual(@as(u64, 2), try store.nextRequestCounter(p));
+}
+
+test "v2 writes keep history and version metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const p = try persist.Persistence.open(alloc, std.testing.io, ":memory:");
+    defer p.close();
+    const store = @import("v2store.zig");
+    const v2sync = @import("v2sync.zig");
+    try store.ensureTables(p);
+    try v2sync.set(p, "k", "first");
+    try v2sync.set(p, "k", "second");
+    const version = (try store.getVersion(p, "k")).?;
+    try std.testing.expect(version.id.len > 0);
+    const history = try store.getHistory(p, "k");
+    try std.testing.expectEqual(@as(usize, 2), history.len);
+    try std.testing.expectEqualStrings("second", history[0].value);
+    try std.testing.expectEqualStrings("first", history[1].value);
+    try std.testing.expectEqualStrings("k", (try p.getEntry("k")).?.key);
+}
+
+test "lamport state and entry are written in one transaction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const p = try persist.Persistence.open(alloc, std.testing.io, ":memory:");
+    defer p.close();
+    try persist.set(p, "atomic", "value");
+    const entry = (try p.getEntry("atomic")).?;
+    try std.testing.expectEqual(p.state.counter, entry.counter);
+    try std.testing.expect(p.state.counter > 0);
+
+    var stmt = try p.rawPrepare("select state from state;");
+    defer stmt.finalize();
+    try std.testing.expect(try stmt.step() == .row);
+    const text = try stmt.columnText(alloc, 0);
+    const decoded = try model.decodeState(alloc, text);
+    try std.testing.expectEqual(decoded.counter, entry.counter);
+}
+
+test "opt-in tuning creates indexes and enables WAL" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const p = try persist.Persistence.open(alloc, std.testing.io, ":memory:");
+    defer p.close();
+    try p.tune();
+    try std.testing.expect(p.tuned);
+
+    var stmt = try p.rawPrepare("select name from sqlite_master where type='index' and name like 'idx_entries_%';");
+    defer stmt.finalize();
+    var found: usize = 0;
+    while (try stmt.step() == .row) found += 1;
+    try std.testing.expectEqual(@as(usize, 4), found);
 }
 
 test "opt-in push fix overrides the Go stale-flag quirk" {

@@ -5,12 +5,23 @@ const c = @import("c");
 const model = @import("model.zig");
 const crypto = @import("crypto.zig");
 const persist = @import("persist.zig");
+const v2sync = @import("v2sync.zig");
 
 const Persistence = persist.Persistence;
 
 /// Serializes access to the shared SQLite handle and in-memory Lamport state.
 /// Go's net/http serves requests concurrently but SQLite serializes writes.
 var db_mutex: std.Thread.Mutex = .{};
+
+/// Opt-in verbose logging (hidden --verbose flag).
+pub var verbose: bool = false;
+
+fn vlog(io: std.Io, alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+    if (!verbose) return;
+    const body = std.fmt.allocPrint(alloc, fmt, args) catch return;
+    const line = std.fmt.allocPrint(alloc, "[kvass] {s}\n", .{body}) catch return;
+    std.Io.File.stderr().writeStreamingAll(io, line) catch {};
+}
 
 /// Mirrors url.Query().Get("q"): '+' becomes a space and %XX is decoded.
 fn queryUnescape(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -62,6 +73,17 @@ fn post(alloc: std.mem.Allocator, io: std.Io, url: []const u8, payload: []const 
     return .{ .status = result.status, .body = try out.toOwnedSlice() };
 }
 
+/// Lightweight reachability check used by the hidden `status` command.
+/// Any HTTP response from the remote counts as reachable.
+pub fn probe(alloc: std.mem.Allocator, io: std.Io, remote: []const u8) bool {
+    if (remote.len == 0) return false;
+    const url = std.fmt.allocPrint(alloc, "{s}/probe", .{remote}) catch return false;
+    var client: std.http.Client = .{ .allocator = alloc, .io = io };
+    defer client.deinit();
+    _ = client.fetch(.{ .location = .{ .url = url }, .method = .GET }) catch return false;
+    return true;
+}
+
 pub fn getRemoteUpdates(p: *Persistence) !void {
     if (p.state.remote_hostname.len == 0) return;
     const request = try model.stringifyUpdateRequest(p.alloc, .{
@@ -70,6 +92,7 @@ pub fn getRemoteUpdates(p: *Persistence) !void {
     });
     const encrypted = try crypto.encrypt(p.alloc, p.io, p.state.key, request);
     const url = try std.fmt.allocPrint(p.alloc, "{s}/pull", .{p.state.remote_hostname});
+    vlog(p.io, p.alloc, "pull from {s} (pid={d}, remote_counter={d})", .{ url, p.state.pid, p.state.remote_counter });
     const response = try post(p.alloc, p.io, url, encrypted);
     // Go does not check the HTTP status code on /pull.
     const body = try crypto.decrypt(p.alloc, p.state.key, response.body);
@@ -91,6 +114,7 @@ pub fn push(p: *Persistence, error_message: *?[]const u8) !void {
     const payload = try model.stringifyEntries(p.alloc, updates);
     const encrypted = try crypto.encrypt(p.alloc, p.io, p.state.key, payload);
     const url = try std.fmt.allocPrint(p.alloc, "{s}/push", .{host});
+    vlog(p.io, p.alloc, "push {d} update(s) to {s}", .{ updates.len, url });
     const response = post(p.alloc, p.io, url, encrypted) catch |err| {
         error_message.* = try std.fmt.allocPrint(p.alloc, "Error posting update to server: Post \"{s}\": {s}", .{ url, @errorName(err) });
         return error.PushFailed;
@@ -108,6 +132,15 @@ fn httpError(req: *std.http.Server.Request, status: std.http.Status, message: []
 
 fn handleRequest(p: *Persistence, io: std.Io, req: *std.http.Server.Request, alloc: std.mem.Allocator) !void {
     const target = req.head.target;
+    vlog(io, alloc, "{s} {s}", .{ @tagName(req.head.method), target });
+    if (std.mem.startsWith(u8, target, "/push2")) {
+        try v2sync.handlePush(p, io, req, alloc);
+        return;
+    }
+    if (std.mem.startsWith(u8, target, "/pull2")) {
+        try v2sync.handlePull(p, io, req, alloc);
+        return;
+    }
     if (std.mem.startsWith(u8, target, "/push")) {
         var buf: [1 << 20]u8 = undefined;
         const reader = req.readerExpectNone(&buf);

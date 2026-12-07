@@ -18,7 +18,7 @@ reimplementation and is not affiliated with the original author.
 
 ```powershell
 zig build                 # produces zig-out/bin/kvass(.exe)
-zig build test            # 21 unit tests (Go test suite ported + extras)
+zig build test            # 49 tests (Go suite ports + v1/v2 extras)
 zig build run -- ls       # run a command directly
 ```
 
@@ -67,7 +67,12 @@ Optimized (`ReleaseSafe`) binaries are attached to each
 | `src/crypto.zig` | AES-256-GCM helpers from `sqlite_persistance.go` |
 | `src/sync.zig` | `src/server.go` + push/pull client in `sqlite_persistance.go` |
 | `src/qr.zig` | `go-qrcode` + `qrcode-terminal` (pure-Zig QR encoder/renderer) |
-| `src/tests.zig` | `src/*_test.go` |
+| `src/v2.zig` | new: hybrid logical clocks and versioned entries |
+| `src/v2store.zig` | new: v2 metadata / history / conflict SQLite tables |
+| `src/v2sync.zig` | new: authenticated v2 push/pull endpoints |
+| `src/security.zig` | new: HMAC envelopes and replay protection |
+| `src/observe.zig` | new: status/config/JSON helpers |
+| `src/tests.zig` | `src/*_test.go` + new feature tests |
 
 ## Commands
 
@@ -78,8 +83,9 @@ arguments).
 
 ## Verified
 
-* `zig build test` — all 16 tests pass (crypto roundtrip, state/entry JSON,
-  CRDT tuple, 100-update overwrite test, push/merge test, key deletion, QR).
+* `zig build test` — all 49 tests pass (crypto roundtrip, state/entry JSON,
+  CRDT tuple, 100-update overwrite test, push/merge test, key deletion, QR,
+  HMAC vectors, HLC ordering, v2 replay protection and version history).
 * Full sync smoke test: two DBs with a shared key, `serve` on
   `127.0.0.1:34521`, push/pull in both directions, `ls`, `url`, `qr`, binary
   values from stdin.
@@ -110,6 +116,73 @@ arguments).
 
   Both flags can appear anywhere on the command line; without them, behavior
   is unchanged.
+
+## Enhanced features (opt-in; default stays 1:1)
+
+All new flags are deliberately absent from `--help`. As in the original
+`teris-io/cli` parser, put options **after** the subcommand.
+
+### Reliability and security
+
+* **Atomic state.** Entry writes and Lamport-state updates now happen in one
+  SQLite transaction (default; no output change). A crash can no longer leave
+  the counter out of sync with the entries table.
+* **Authenticated transport.** The v2 endpoints sign every payload with
+  HMAC-SHA256 keyed by the shared 32-byte AES key and reject tampered envelopes.
+* **Replay protection.** Each v2 request carries a strictly increasing counter;
+  stale or repeated requests are rejected with HTTP 401.
+* **TLS.** HTTPS remote URLs work for clients via Zig's HTTP client. Zig 0.16
+  does not ship a TLS *server*, so run `kvass serve` behind a TLS-terminating
+  reverse proxy if you need encrypted server sockets. Payloads are AES-256-GCM
+  encrypted in either case.
+
+### Performance and observability
+
+* `--tune` — enable SQLite WAL mode and indexes on `key`, `counter`,
+  `urltoken` and `NeedsToBePushed`.
+* `--version` — print `kvass-zig <version>`.
+* `--verbose` — log push/pull activity to stderr.
+* `--json` — machine-readable output for `ls`, `config show`, `status` and
+  `v2 conflicts`.
+* Hidden `status` command — protocol, counters, pending pushes, conflict count,
+  configured remote and reachability:
+
+```powershell
+kvass --version
+kvass status --json --db=my.sqlite
+kvass set --tune --verbose --db=my.sqlite key value
+```
+
+### v2 sync protocol (`--v2`)
+
+Opt in per invocation with `--v2`. The server always serves both the original
+`/push`, `/pull`, `/get` endpoints and the new `/push2`, `/pull2` endpoints, so
+v1 and v2 clients can coexist.
+
+* **Hybrid logical clocks** replace wall-clock-only conflict resolution: each
+  key version has an HLC `(wall_ms, logical, pid)`, a random version id and a
+  parent id. Causal chains are preserved; concurrent writes are detected when a
+  version's parent is not the current version.
+* **Conflict log and history.** Concurrent versions are recorded instead of
+  silently discarded; the HLC winner becomes the visible value, while all
+  versions remain in `v2_history` for audit.
+* **Resolution.** Choose any historical version explicitly.
+* **Database compatibility.** All v2 metadata lives in separate tables; the
+  original 7-column `entries` table and state JSON are untouched, so Go clients
+  can still read the same database.
+
+```powershell
+kvass set --v2 --db=local.sqlite key value
+kvass get --v2 --db=local.sqlite key
+kvass status --v2 --json --db=local.sqlite
+kvass v2 log --v2 --db=local.sqlite key
+kvass v2 conflicts --v2 --json --db=local.sqlite
+kvass v2 resolve --v2 --db=local.sqlite key VERSION_ID
+```
+
+Verified end to end with three nodes: two nodes diverged from a common version,
+the server and client both recorded the conflict, all three versions appeared
+in the history, and `v2 resolve` cleared the conflict.
 
 ## Deliberate compatibility notes (default mode)
 

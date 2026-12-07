@@ -22,6 +22,10 @@ pub const Persistence = struct {
     /// Opt-in fix: keep a freshly created entry's push flag instead of
     /// inheriting the stale flag of the row it replaces (Go quirk).
     fix_push_flag: bool = false,
+    /// Opt-in SQLite performance tuning (WAL + indexes).
+    tuned: bool = false,
+    /// Opt-in v2 protocol metadata tables enabled for this handle.
+    v2_enabled: bool = false,
 
     pub fn open(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !*Persistence {
         // Go's sql.Open is lazy: os.Stat(path) runs before any file is created.
@@ -80,7 +84,7 @@ pub const Persistence = struct {
         _ = c.sqlite3_close(self.db);
     }
 
-    fn exec(self: *Persistence, sql: []const u8) !void {
+    pub fn exec(self: *Persistence, sql: []const u8) !void {
         const zsql = try self.alloc.dupeZ(u8, sql);
         var errmsg: [*c]u8 = null;
         const rc = c.sqlite3_exec(self.db, zsql.ptr, null, null, &errmsg);
@@ -104,16 +108,16 @@ pub const Persistence = struct {
         return .{ .ptr = stmt.? };
     }
 
-    const Statement = struct {
+    pub const Statement = struct {
         ptr: *c.sqlite3_stmt,
 
-        fn finalize(s: *Statement) void {
+        pub fn finalize(s: *Statement) void {
             _ = c.sqlite3_finalize(s.ptr);
         }
 
-        const StepResult = enum { row, done };
+        pub const StepResult = enum { row, done };
 
-        fn step(s: *Statement) !StepResult {
+        pub fn step(s: *Statement) !StepResult {
             return switch (c.sqlite3_step(s.ptr)) {
                 c.SQLITE_ROW => .row,
                 c.SQLITE_DONE => .done,
@@ -121,7 +125,7 @@ pub const Persistence = struct {
             };
         }
 
-        fn bindInt(s: *Statement, idx: c_int, value: i64) !void {
+        pub fn bindInt(s: *Statement, idx: c_int, value: i64) !void {
             if (c.sqlite3_bind_int64(s.ptr, idx, value) != c.SQLITE_OK) return error.SqliteBind;
         }
 
@@ -130,17 +134,17 @@ pub const Persistence = struct {
         // the statement. Avoiding the SQLITE_TRANSIENT macro also keeps the
         // translated header portable to targets such as aarch64, where Zig's
         // C translator cannot cast -1 to a function pointer.
-        fn bindText(s: *Statement, idx: c_int, text: []const u8) !void {
+        pub fn bindText(s: *Statement, idx: c_int, text: []const u8) !void {
             const ptr: [*c]const u8 = if (text.len == 0) @ptrCast(@as([*:0]const u8, "")) else @ptrCast(text.ptr);
             if (c.sqlite3_bind_text(s.ptr, idx, ptr, @intCast(text.len), null) != c.SQLITE_OK) return error.SqliteBind;
         }
 
-        fn bindBlob(s: *Statement, idx: c_int, bytes: []const u8) !void {
+        pub fn bindBlob(s: *Statement, idx: c_int, bytes: []const u8) !void {
             const ptr: *const anyopaque = if (bytes.len == 0) @ptrCast(&empty_blob) else @ptrCast(@alignCast(bytes.ptr));
             if (c.sqlite3_bind_blob(s.ptr, idx, ptr, @intCast(bytes.len), null) != c.SQLITE_OK) return error.SqliteBind;
         }
 
-        fn columnText(s: *Statement, alloc: std.mem.Allocator, idx: c_int) ![]const u8 {
+        pub fn columnText(s: *Statement, alloc: std.mem.Allocator, idx: c_int) ![]const u8 {
             const ptr = c.sqlite3_column_text(s.ptr, idx);
             if (ptr == null) return "";
             const len: usize = @intCast(c.sqlite3_column_bytes(s.ptr, idx));
@@ -148,7 +152,7 @@ pub const Persistence = struct {
             return alloc.dupe(u8, bytes[0..len]);
         }
 
-        fn columnBlob(s: *Statement, alloc: std.mem.Allocator, idx: c_int) ![]const u8 {
+        pub fn columnBlob(s: *Statement, alloc: std.mem.Allocator, idx: c_int) ![]const u8 {
             const ptr = c.sqlite3_column_blob(s.ptr, idx);
             const len: usize = @intCast(c.sqlite3_column_bytes(s.ptr, idx));
             if (ptr == null or len == 0) return "";
@@ -156,22 +160,51 @@ pub const Persistence = struct {
             return alloc.dupe(u8, bytes[0..len]);
         }
 
-        fn columnInt(s: *Statement, idx: c_int) i64 {
+        pub fn columnInt(s: *Statement, idx: c_int) i64 {
             return c.sqlite3_column_int64(s.ptr, idx);
         }
 
-        fn columnBool(s: *Statement, idx: c_int) bool {
+        pub fn columnBool(s: *Statement, idx: c_int) bool {
             return c.sqlite3_column_int64(s.ptr, idx) != 0;
         }
     };
 
-    pub fn commitState(self: *Persistence) !void {
+    fn writeStateInTransaction(self: *Persistence) !void {
         const state_json = try model.stringifyState(self.alloc, self.state);
-        try self.exec("DELETE from state;");
-        var stmt = try self.prepare("INSERT into state values (?);");
-        defer stmt.finalize();
-        try stmt.bindText(1, state_json);
-        if (try stmt.step() != .done) return error.SqliteStep;
+        {
+            var del = try self.prepare("DELETE from state;");
+            defer del.finalize();
+            if (try del.step() != .done) return error.SqliteStep;
+        }
+        var ins = try self.prepare("INSERT into state values (?);");
+        defer ins.finalize();
+        try ins.bindText(1, state_json);
+        if (try ins.step() != .done) return error.SqliteStep;
+    }
+
+    /// Exposed for tests that inspect the SQLite file directly.
+    pub fn rawPrepare(self: *Persistence, sql: []const u8) !Statement {
+        return self.prepare(sql);
+    }
+
+    pub fn commitState(self: *Persistence) !void {
+        try self.exec("BEGIN");
+        errdefer self.exec("ROLLBACK") catch {};
+        try self.writeStateInTransaction();
+        try self.exec("COMMIT");
+    }
+
+    /// Opt-in performance tuning. Indexes and WAL mode do not change query
+    /// results or the logical schema; the Go-compatible file format remains
+    /// readable by the original implementation.
+    pub fn tune(self: *Persistence) !void {
+        try self.exec("PRAGMA journal_mode=WAL;");
+        try self.exec("PRAGMA synchronous=NORMAL;");
+        try self.exec("CREATE INDEX IF NOT EXISTS idx_entries_key ON entries(key);");
+        try self.exec("CREATE INDEX IF NOT EXISTS idx_entries_counter ON entries(counter);");
+        try self.exec("CREATE INDEX IF NOT EXISTS idx_entries_token ON entries(urltoken);");
+        try self.exec("CREATE INDEX IF NOT EXISTS idx_entries_push ON entries(NeedsToBePushed);");
+        self.tuned = true;
     }
 
     pub fn getProcessID(self: *Persistence) u32 {
@@ -301,8 +334,9 @@ pub const Persistence = struct {
             if (try ins.step() != .done) return error.SqliteStep;
         }
 
+        // Entry mutation and Lamport state are now one atomic transaction.
+        try self.writeStateInTransaction();
         try self.exec("COMMIT");
-        try self.commitState();
     }
 };
 

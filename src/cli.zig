@@ -6,6 +6,10 @@ const persist = @import("persist.zig");
 const crypto = @import("crypto.zig");
 const sync = @import("sync.zig");
 const qr = @import("qr.zig");
+const observe = @import("observe.zig");
+const v2sync = @import("v2sync.zig");
+const v2store = @import("v2store.zig");
+const v2 = @import("v2.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -44,6 +48,10 @@ const Options = struct {
     // default output remains byte-for-byte compatible.
     fix_push_flag: bool = false,
     fix_get_newline: bool = false,
+    tune: bool = false,
+    verbose: bool = false,
+    json: bool = false,
+    v2: bool = false,
 };
 
 const app_opts = [_]OptDef{
@@ -53,6 +61,10 @@ const app_opts = [_]OptDef{
 const fix_opts = [_]OptDef{
     .{ .key = "fix-push-flag", .descr = "do not inherit the stale push flag when overwriting a key", .typ = .boolean },
     .{ .key = "fix-get-newline", .descr = "print the missing-key newline to stdout instead of stderr", .typ = .boolean },
+    .{ .key = "tune", .descr = "enable WAL mode and indexes for better performance", .typ = .boolean },
+    .{ .key = "verbose", .descr = "log sync activity to stderr", .typ = .boolean },
+    .{ .key = "json", .descr = "emit machine-readable JSON", .typ = .boolean },
+    .{ .key = "v2", .descr = "use the HLC-based v2 sync protocol", .typ = .boolean },
 };
 
 const cmd_ls = Command{ .key = "ls", .descr = "list keys", .action = actLs };
@@ -124,6 +136,33 @@ const app_commands = [_]*const Command{
     &cmd_ls, &cmd_get, &cmd_set, &cmd_rm, &cmd_url, &cmd_qr, &cmd_config, &cmd_serve,
 };
 
+// Hidden commands are accepted by the parser but omitted from --help so the
+// default usage text stays byte-for-byte identical to the Go original.
+const cmd_status = Command{ .key = "status", .descr = "show sync status", .action = actStatus };
+const cmd_v2_log = Command{
+    .key = "log",
+    .descr = "show version history of a key",
+    .args = &.{.{ .key = "key", .descr = "the key to inspect" }},
+    .action = actV2Log,
+};
+const cmd_v2_conflicts = Command{ .key = "conflicts", .descr = "list unresolved sync conflicts", .action = actV2Conflicts };
+const cmd_v2_resolve = Command{
+    .key = "resolve",
+    .descr = "resolve a conflict by version id",
+    .args = &.{
+        .{ .key = "key", .descr = "the conflicting key" },
+        .{ .key = "version", .descr = "the version id to keep" },
+    },
+    .action = actV2Resolve,
+};
+const cmd_v2 = Command{
+    .key = "v2",
+    .descr = "v2 protocol tools",
+    .subcommands = &.{ &cmd_v2_log, &cmd_v2_conflicts, &cmd_v2_resolve },
+    .action = actV2Root,
+};
+const all_commands = app_commands ++ [_]*const Command{ &cmd_status, &cmd_v2 };
+
 const app_description = "- a personal KV store";
 
 fn findCommand(cmds: []const *const Command, key: []const u8) ?*const Command {
@@ -155,7 +194,7 @@ fn parse(alloc: Allocator, argv: []const []const u8) !Parsed {
         .invocation = std.array_list.Managed([]const u8).init(alloc),
         .args = std.array_list.Managed([]const u8).init(alloc),
     };
-    var cmd_list: []const *const Command = &app_commands;
+    var cmd_list: []const *const Command = &all_commands;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const cmd = findCommand(cmd_list, argv[i]) orelse break;
@@ -167,7 +206,7 @@ fn parse(alloc: Allocator, argv: []const []const u8) !Parsed {
     for (app_opts) |o| try accepted.append(o.key);
     for (fix_opts) |o| try accepted.append(o.key);
     for (result.invocation.items) |key| {
-        const cmd = findCommand(&app_commands, key) orelse continue;
+        const cmd = findCommand(&all_commands, key) orelse continue;
         for (cmd.opts) |o| try accepted.append(o.key);
         if (std.mem.eql(u8, key, "config")) {
             // config subcommands define no options.
@@ -209,6 +248,10 @@ fn parse(alloc: Allocator, argv: []const []const u8) !Parsed {
                 }
                 if (std.mem.eql(u8, key, "fix-push-flag")) result.opts.fix_push_flag = true;
                 if (std.mem.eql(u8, key, "fix-get-newline")) result.opts.fix_get_newline = true;
+                if (std.mem.eql(u8, key, "tune")) result.opts.tune = true;
+                if (std.mem.eql(u8, key, "verbose")) result.opts.verbose = true;
+                if (std.mem.eql(u8, key, "json")) result.opts.json = true;
+                if (std.mem.eql(u8, key, "v2")) result.opts.v2 = true;
                 continue;
             }
             if (eq == null) {
@@ -236,7 +279,7 @@ fn parse(alloc: Allocator, argv: []const []const u8) !Parsed {
     // validate positional args of the deepest command
     var expected: []const ArgDef = &.{};
     if (result.invocation.items.len > 0) {
-        var cmd_list2: []const *const Command = &app_commands;
+        var cmd_list2: []const *const Command = &all_commands;
         var cmd: ?*const Command = null;
         for (result.invocation.items) |key| {
             cmd = findCommand(cmd_list2, key);
@@ -296,7 +339,7 @@ fn appendArgString(w: *std.Io.Writer, args: []const ArgDef) !void {
 const UsageLine = struct { section: []const u8, key: []const u8, value: []const u8 };
 
 fn commandAt(invocation: []const []const u8) ?*const Command {
-    var cmds: []const *const Command = &app_commands;
+    var cmds: []const *const Command = &all_commands;
     var found: ?*const Command = null;
     for (invocation) |key| {
         found = findCommand(cmds, key) orelse return null;
@@ -392,6 +435,10 @@ fn getPersistance(alloc: Allocator, io: Io, environ: *const std.process.Environ.
     }
     const p = try persist.Persistence.open(alloc, io, path);
     p.fix_push_flag = opts.fix_push_flag;
+    p.v2_enabled = opts.v2;
+    if (p.v2_enabled) try v2store.ensureTables(p);
+    if (opts.tune) try p.tune();
+    sync.verbose = opts.verbose;
     return p;
 }
 
@@ -401,8 +448,16 @@ fn actLs(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args
     _ = args;
     const p = try getPersistance(alloc, io, environ, opts);
     defer p.close();
-    sync.getRemoteUpdates(p) catch |err| logRemoteError(io, err);
+    if (p.v2_enabled) {
+        v2sync.pull(p) catch |err| logRemoteError(io, err);
+    } else {
+        sync.getRemoteUpdates(p) catch |err| logRemoteError(io, err);
+    }
     const keys = try p.getKeys();
+    if (opts.json) {
+        try out(io, try observe.keysJson(alloc, keys));
+        return 0;
+    }
     for (keys) |key| {
         const line = try std.fmt.allocPrint(alloc, "{s}\n", .{key});
         try out(io, line);
@@ -410,10 +465,36 @@ fn actLs(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args
     return 0;
 }
 
+fn actStatus(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
+    _ = args;
+    const p = try getPersistance(alloc, io, environ, opts);
+    defer p.close();
+    const pending = (try p.getUpdates(.{ .counter = p.state.remote_counter, .process_id = model.ReservedProcessID })).len;
+    const reachable = sync.probe(alloc, io, p.state.remote_hostname);
+    const protocol: []const u8 = if (p.v2_enabled) "v2" else "v1";
+    const conflict_count: usize = if (p.v2_enabled) (try v2store.listConflicts(p)).len else 0;
+    if (opts.json) {
+        try out(io, try observe.statusJson(alloc, p.state.pid, p.state.remote_hostname, p.state.counter, p.state.remote_counter, pending, conflict_count, reachable, protocol));
+        return 0;
+    }
+    const remote = if (p.state.remote_hostname.len == 0) "(None)" else p.state.remote_hostname;
+    const text = try std.fmt.allocPrint(
+        alloc,
+        "Protocol:       \t{s}\nCounter:        \t{d}\nRemoteCounter:  \t{d}\nPending pushes: \t{d}\nRemote:         \t{s}\nReachable:      \t{s}\nConflicts:      \t{d}\n",
+        .{ protocol, p.state.counter, p.state.remote_counter, pending, remote, if (reachable) "yes" else "no", conflict_count },
+    );
+    try out(io, text);
+    return 0;
+}
+
 fn actGet(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
     const p = try getPersistance(alloc, io, environ, opts);
     defer p.close();
-    sync.getRemoteUpdates(p) catch |err| logRemoteError(io, err);
+    if (p.v2_enabled) {
+        v2sync.pull(p) catch |err| logRemoteError(io, err);
+    } else {
+        sync.getRemoteUpdates(p) catch |err| logRemoteError(io, err);
+    }
     const entry = try p.getEntry(args[0]);
     if (entry == null) {
         // Go's builtin println() writes to stderr; --fix-get-newline
@@ -440,26 +521,44 @@ fn actSet(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, arg
     } else {
         value = try std.fmt.allocPrint(alloc, "{s}\n", .{args[1]});
     }
-    try persist.set(p, args[0], value);
     var push_error: ?[]const u8 = null;
-    sync.push(p, &push_error) catch {
-        const msg = try std.fmt.allocPrint(alloc, "Could not push changes to server:  {s}\n", .{push_error orelse "Error posting update to server: <nil>"});
-        try out(io, msg);
-        return 1;
-    };
+    if (p.v2_enabled) {
+        try v2sync.set(p, args[0], value);
+        v2sync.push(p, &push_error) catch {
+            const msg = try std.fmt.allocPrint(alloc, "Could not push changes to server:  {s}\n", .{push_error orelse "v2 push failed"});
+            try out(io, msg);
+            return 1;
+        };
+    } else {
+        try persist.set(p, args[0], value);
+        sync.push(p, &push_error) catch {
+            const msg = try std.fmt.allocPrint(alloc, "Could not push changes to server:  {s}\n", .{push_error orelse "Error posting update to server: <nil>"});
+            try out(io, msg);
+            return 1;
+        };
+    }
     return 0;
 }
 
 fn actRm(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
     const p = try getPersistance(alloc, io, environ, opts);
     defer p.close();
-    try persist.delete(p, args[0]);
     var push_error: ?[]const u8 = null;
-    sync.push(p, &push_error) catch {
-        const msg = try std.fmt.allocPrint(alloc, "Could not push changes to server:  {s}\n", .{push_error orelse "Error posting update to server: <nil>"});
-        try out(io, msg);
-        return 1;
-    };
+    if (p.v2_enabled) {
+        try v2sync.delete(p, args[0]);
+        v2sync.push(p, &push_error) catch {
+            const msg = try std.fmt.allocPrint(alloc, "Could not push changes to server:  {s}\n", .{push_error orelse "v2 push failed"});
+            try out(io, msg);
+            return 1;
+        };
+    } else {
+        try persist.delete(p, args[0]);
+        sync.push(p, &push_error) catch {
+            const msg = try std.fmt.allocPrint(alloc, "Could not push changes to server:  {s}\n", .{push_error orelse "Error posting update to server: <nil>"});
+            try out(io, msg);
+            return 1;
+        };
+    }
     return 0;
 }
 
@@ -476,6 +575,10 @@ fn actConfigShow(alloc: Allocator, io: Io, environ: *const std.process.Environ.M
     _ = args;
     const p = try getPersistance(alloc, io, environ, opts);
     const remote = if (p.state.remote_hostname.len == 0) "(None)" else p.state.remote_hostname;
+    if (opts.json) {
+        try out(io, try observe.configJson(alloc, p.state.key, p.state.pid, remote, p.state.remote_counter, p.state.counter));
+        return 0;
+    }
     const text = try std.fmt.allocPrint(alloc, "Encryption Key:  \t{s}\nProcessID:       \t{d}\nRemote:          \t{s}\n", .{ p.state.key, p.state.pid, remote });
     try out(io, text);
     return 0;
@@ -594,7 +697,11 @@ fn actUrl(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, arg
 fn actQr(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
     const p = try getPersistance(alloc, io, environ, opts);
     defer p.close();
-    sync.getRemoteUpdates(p) catch |err| logRemoteError(io, err);
+    if (p.v2_enabled) {
+        v2sync.pull(p) catch |err| logRemoteError(io, err);
+    } else {
+        sync.getRemoteUpdates(p) catch |err| logRemoteError(io, err);
+    }
     const url = (try shareUrl(alloc, p, args[0])) orelse {
         errout(io, "Key not found.\n");
         return 1;
@@ -602,6 +709,62 @@ fn actQr(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args
     const rendered = try qr.renderAlloc(alloc, url);
     try out(io, rendered);
     return 0;
+}
+
+fn actV2Root(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
+    _ = alloc;
+    _ = io;
+    _ = environ;
+    _ = args;
+    _ = opts;
+    return 1;
+}
+
+fn actV2Log(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
+    const p = try getPersistance(alloc, io, environ, opts);
+    defer p.close();
+    const rows = try v2store.getHistory(p, args[0]);
+    for (rows) |row| {
+        const line = try std.fmt.allocPrint(alloc, "{s} parent={s} hlc={d}.{d} value_bytes={d}\n", .{ row.version_id, row.parent_id, row.hlc.wall, row.hlc.logical, row.value.len });
+        try out(io, line);
+    }
+    return 0;
+}
+
+fn actV2Conflicts(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
+    _ = args;
+    const p = try getPersistance(alloc, io, environ, opts);
+    defer p.close();
+    const rows = try v2store.listConflicts(p);
+    if (opts.json) {
+        var list = std.array_list.Managed(observe.Conflict).init(alloc);
+        for (rows) |row| {
+            try list.append(.{
+                .key = row.key,
+                .current_id = row.current_id,
+                .incoming_id = row.incoming.version.id,
+                .wall_ms = row.incoming.version.hlc.wall,
+            });
+        }
+        try out(io, try observe.conflictsJson(alloc, list.items));
+        return 0;
+    }
+    for (rows) |row| {
+        const line = try std.fmt.allocPrint(alloc, "{s}\tcurrent={s}\tincoming={s}\thlc={d}\n", .{ row.key, row.current_id, row.incoming.version.id, row.incoming.version.hlc.wall });
+        try out(io, line);
+    }
+    return 0;
+}
+
+fn actV2Resolve(alloc: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8, opts: *const Options) !u8 {
+    const p = try getPersistance(alloc, io, environ, opts);
+    defer p.close();
+    if (try v2store.resolveConflict(p, args[0], args[1])) {
+        try out(io, "resolved\n");
+        return 0;
+    }
+    try out(io, "version not found\n");
+    return 1;
 }
 
 fn appName(alloc: Allocator, argv0: []const u8) ![]const u8 {
@@ -612,6 +775,13 @@ fn appName(alloc: Allocator, argv0: []const u8) ![]const u8 {
 }
 
 pub fn run(alloc: Allocator, io: Io, argv: []const []const u8, environ: *const std.process.Environ.Map) !u8 {
+    for (argv[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--version")) {
+            const line = try std.fmt.allocPrint(alloc, "{s}\n", .{observe.versionString()});
+            try out(io, line);
+            return 0;
+        }
+    }
     const name = try appName(alloc, argv[0]);
     var parsed = try parse(alloc, argv);
     if (parsed.err_msg) |msg| {
