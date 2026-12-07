@@ -9,3 +9,4 @@ release/
 release-*/
 *.out
 payload.bin
+AGENTS.md
