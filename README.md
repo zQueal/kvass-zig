@@ -40,6 +40,22 @@ on-disk format as the Go version).
 zig build -Dtarget=x86_64-linux-gnu
 ```
 
+## Prebuilt binaries
+
+Optimized (`ReleaseSafe`) binaries are attached to each
+[GitHub release](https://github.com/zQueal/kvass-zig/releases/latest):
+
+| File | Platform |
+| --- | --- |
+| `kvass-<version>-x86_64-windows.exe` | Windows x86_64 |
+| `kvass-<version>-x86_64-linux-gnu` | Linux x86_64 (glibc, dynamically linked) |
+| `kvass-<version>-x86_64-linux-musl` | Linux x86_64 (musl, statically linked) |
+| `kvass-<version>-aarch64-linux-gnu` | Linux ARM64 (glibc, dynamically linked) |
+| `kvass-<version>-aarch64-linux-musl` | Linux ARM64 (musl, statically linked) |
+
+`SHA256SUMS.txt` is included with each release; verify with
+`sha256sum -c SHA256SUMS.txt` (or `Get-FileHash` on Windows).
+
 ## Source layout
 
 | File | Go counterpart |

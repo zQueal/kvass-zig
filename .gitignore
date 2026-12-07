@@ -4,5 +4,7 @@ kvass
 *.sqlite
 zig-out/
 .zig-cache/
+dist/
+release/
 *.out
 payload.bin
