@@ -6,5 +6,6 @@ zig-out/
 .zig-cache/
 dist/
 release/
+release-*/
 *.out
 payload.bin
